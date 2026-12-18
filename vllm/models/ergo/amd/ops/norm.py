@@ -13,6 +13,11 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..akr_glue import step_rows
 
+# The largest step whose routed and shared expert partials the stock boundary
+# all-reduces in one call: decode-size all-reduces are latency-bound, while for
+# prefill-size ones the concatenation costs more than the launch it saves.
+PACKED_MAX_ROWS = 4096
+
 
 @triton.jit
 def _residual_norm_kernel(
@@ -184,8 +189,17 @@ class AllReduceBoundary:
             # amd_kernels route `ergo_boundary_attn` / `ergo_boundary_ffn`
             if covered(self.route, reason):
                 return comm.allreduce_residual_norm(*args, next_input=next_input)
-        branch = tensor_model_parallel_all_reduce(branch)
-        if shared is not None:
+        if shared is None:
+            branch = tensor_model_parallel_all_reduce(branch)
+        elif branch.shape[0] <= PACKED_MAX_ROWS:
+            # One 2-D all-reduce sums both partials (the nvidia path's). The
+            # shared expert's output is normed after the reduction, so it rides
+            # along rather than being added to the branch.
+            branch, shared = tensor_model_parallel_all_reduce(
+                torch.cat((branch, shared))
+            ).chunk(2)
+        else:
+            branch = tensor_model_parallel_all_reduce(branch)
             shared = tensor_model_parallel_all_reduce(shared)
         return residual_norm(
             branch,
